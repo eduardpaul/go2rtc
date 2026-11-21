@@ -41,7 +41,7 @@ func (s *Server) Start() error {
 	if s.conn, err = net.ListenPacket("udp", s.address); err != nil {
 		return err
 	}
-	go s.handle()
+	go s.handle(s.conn)
 	return nil
 }
 
@@ -58,7 +58,7 @@ func (s *Server) AddSession(session *Session) {
 		if s.conn, err = net.ListenPacket("udp", s.address); err != nil {
 			return
 		}
-		go s.handle()
+		go s.handle(s.conn)
 	}
 
 	session.conn = s.conn
@@ -87,10 +87,14 @@ func (s *Server) GetSession(ssrc uint32) (session *Session) {
 	return
 }
 
-func (s *Server) handle() error {
+// handle reads the socket it was started for, never s.conn: Close and DelSession
+// set s.conn to nil (and AddSession may then open a new socket) while this loop
+// runs, so reading the field would dereference nil or pick up the next socket.
+// It ends when its own socket is closed.
+func (s *Server) handle(conn net.PacketConn) error {
 	b := make([]byte, 2048)
 	for {
-		n, _, err := s.conn.ReadFrom(b)
+		n, _, err := conn.ReadFrom(b)
 		if err != nil {
 			return err
 		}
