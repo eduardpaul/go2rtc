@@ -119,3 +119,28 @@ func TestProxyHandleAccExit(t *testing.T) {
 	close(p.done)
 	waitReturn(t, ch)
 }
+
+func TestProxyAccessoryHang(t *testing.T) {
+	old := proxyTimeout
+	proxyTimeout = 200 * time.Millisecond
+	defer func() { proxyTimeout = old }()
+
+	iphone, con := hapPipe(t)
+	acc, camera := hapPipe(t)
+
+	handler := ProxyHandler(proxyServer{}, acc)
+
+	ch := make(chan error)
+	go func() { ch <- handler(con) }()
+
+	// controller asks, accessory doesn't answer, controller leaves
+	_, err := iphone.Write([]byte("GET /characteristics?id=1.1 HTTP/1.1\r\nHost: test\r\n\r\n"))
+	require.NoError(t, err)
+	_ = iphone.Close()
+	waitReturn(t, ch)
+
+	// accessory conn shouldn't be left open
+	_, err = http.ReadRequest(bufio.NewReaderSize(camera, 0x1000))
+	require.NoError(t, err)
+	waitClosed(t, camera)
+}

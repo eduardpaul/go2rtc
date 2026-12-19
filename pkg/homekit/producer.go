@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
@@ -17,6 +18,17 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/hap/camera"
 	"github.com/AlexxIT/go2rtc/pkg/srtp"
 	"github.com/pion/rtp"
+)
+
+const (
+	// setupDeadline limits all HAP requests for starting the stream
+	setupDeadline = 2 * core.ConnDeadline
+	// endDeadline limits the request for ending the stream, because Stop
+	// is called under the stream lock and the camera may not answer anymore
+	endDeadline = time.Second
+	// audioOnlyDeadline - how long audio alone keeps the session which should
+	// have video, but the camera hasn't sent any. Somebody may be talking.
+	audioOnlyDeadline = 4 * core.ConnDeadline
 )
 
 // Deprecated: rename to Producer
@@ -43,7 +55,16 @@ type Client struct {
 	audioSend uint32
 	audioSeq  uint16
 
-	stream *camera.Stream
+	// tracks can be added after Start, so they are looked up for each packet
+	videoTrack atomic.Pointer[core.Receiver]
+	audioTrack atomic.Pointer[core.Receiver]
+
+	firstMedia atomic.Int64 // time of the first and the last media packets
+	lastMedia  atomic.Int64
+
+	streamMu sync.Mutex // protects stream, SRTP servers and closed
+	stream   *camera.Stream
+	closed   bool
 
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
@@ -69,6 +90,13 @@ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
 		srtp: server,
 	}
 
+	// device can pass pair-verify and not answer after that, it's a dial error:
+	// a producer without medias will leave its consumers without tracks
+	if err = client.readMedias(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
 	return client, nil
 }
 
@@ -76,33 +104,29 @@ func (c *Client) Conn() net.Conn {
 	return c.hap.Conn
 }
 
-func (c *Client) GetMedias() []*core.Media {
-	if c.Medias != nil {
-		return c.Medias
-	}
-
-	// GetMedias called under the stream lock, so don't wait forever for an answer
+func (c *Client) readMedias() error {
+	// called under the stream lock, so don't wait forever for an answer
 	_ = c.hap.Conn.SetDeadline(time.Now().Add(core.ConnDeadline))
 	acc, err := c.hap.GetFirstAccessory()
 	_ = c.hap.Conn.SetDeadline(time.Time{})
 	if err != nil {
-		return nil
+		return err
 	}
 
 	char := acc.GetCharacter(camera.TypeSupportedVideoStreamConfiguration)
 	if char == nil {
-		return nil
+		return errors.New("homekit: accessory without video config")
 	}
 	if err = char.ReadTLV8(&c.videoConfig); err != nil {
-		return nil
+		return err
 	}
 
 	char = acc.GetCharacter(camera.TypeSupportedAudioStreamConfiguration)
 	if char == nil {
-		return nil
+		return errors.New("homekit: accessory without audio config")
 	}
 	if err = char.ReadTLV8(&c.audioConfig); err != nil {
-		return nil
+		return err
 	}
 
 	c.SDP = fmt.Sprintf("%+v\n%+v", c.videoConfig, c.audioConfig)
@@ -138,10 +162,43 @@ func (c *Client) GetMedias() []*core.Media {
 		},
 	})
 
-	return c.Medias
+	return nil
+}
+
+func (c *Client) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
+	track, err := c.Connection.GetTrack(media, codec)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case codec.Name == core.CodecJPEG: // snapshots, not from the stream
+	case codec.Kind() == core.KindVideo:
+		c.videoTrack.Store(track)
+	case codec.Kind() == core.KindAudio:
+		c.audioTrack.Store(track)
+	}
+
+	return track, nil
+}
+
+// MediaTime returns how long the session was giving media. A session can start
+// without errors and give nothing (ex. the camera is a battery or a wireless unit
+// behind a hub and the hub has lost it).
+func (c *Client) MediaTime() time.Duration {
+	return time.Duration(c.lastMedia.Load() - c.firstMedia.Load())
+}
+
+func (c *Client) onMedia() {
+	now := time.Now().UnixNano()
+	c.firstMedia.CompareAndSwap(0, now)
+	c.lastMedia.Store(now)
 }
 
 func (c *Client) Start() error {
+	// leave nothing open on the camera, whatever the reason for the exit
+	defer c.close()
+
 	if c.Receivers == nil {
 		return errors.New("producer without tracks")
 	}
@@ -150,67 +207,68 @@ func (c *Client) Start() error {
 		return c.startMJPEG()
 	}
 
-	videoTrack := c.trackByKind(core.KindVideo)
-	videoCodec := trackToVideo(videoTrack, &c.videoConfig.Codecs[0], c.MaxWidth, c.MaxHeight)
+	videoCodec := trackToVideo(c.videoTrack.Load(), &c.videoConfig.Codecs[0], c.MaxWidth, c.MaxHeight)
 
-	audioTrack := c.trackByKind(core.KindAudio)
-	audioCodec := trackToAudio(audioTrack, &c.audioConfig.Codecs[0])
+	audioCodec := trackToAudio(c.audioTrack.Load(), &c.audioConfig.Codecs[0])
 
-	c.videoSRTP = srtp.NewServer(":0")
-	if err := c.videoSRTP.Start(); err != nil {
-		return err
-	}
-	c.audioSRTP = srtp.NewServer(":0")
-	if err := c.audioSRTP.Start(); err != nil {
-		c.videoSRTP.Close()
+	if err := c.startSRTP(); err != nil {
 		return err
 	}
 
-	c.videoSession = &srtp.Session{Local: c.srtpEndpoint(c.videoSRTP)}
-	c.audioSession = &srtp.Session{Local: c.srtpEndpoint(c.audioSRTP)}
-
-	var err error
-	c.stream, err = camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
+	// without a deadline a hung camera will block the producer forever
+	_ = c.hap.Conn.SetDeadline(time.Now().Add(setupDeadline))
+	stream, err := camera.NewStream(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate)
 	if err != nil {
-		c.videoSRTP.Close()
-		c.audioSRTP.Close()
 		return err
 	}
+	_ = c.hap.Conn.SetDeadline(time.Time{})
 
 	c.videoSession.PayloadType = 99
 	c.videoSession.RTCPInterval = 500 * time.Millisecond
 	c.audioSession.PayloadType = 110
 	c.audioSession.RTCPInterval = 5 * time.Second
 
-	c.videoSRTP.AddSession(c.videoSession)
-	c.audioSRTP.AddSession(c.audioSession)
-
+	start := time.Now()
 	deadline := time.NewTimer(core.ConnDeadline)
 
-	if videoTrack != nil {
-		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
-			deadline.Reset(core.ConnDeadline)
-			videoTrack.WriteRTP(packet)
-			c.Recv += len(packet.Payload)
-		}
+	var hasVideo atomic.Bool
 
-		if audioTrack != nil {
-			c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
-				audioTrack.WriteRTP(packet)
-				c.Recv += len(packet.Payload)
-			}
+	c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
+		track := c.videoTrack.Load()
+		if track == nil {
+			return
 		}
-	} else {
-		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
-			deadline.Reset(core.ConnDeadline)
-			audioTrack.WriteRTP(packet)
-			c.Recv += len(packet.Payload)
-		}
+		hasVideo.Store(true)
+		deadline.Reset(core.ConnDeadline)
+		c.onMedia()
+		track.WriteRTP(packet)
+		c.Recv += len(packet.Payload)
 	}
 
-	if c.audioSession.OnReadRTP != nil {
-		c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+	c.audioSession.OnReadRTP = timekeeper(func(packet *rtp.Packet) {
+		track := c.audioTrack.Load()
+		if track == nil {
+			return
+		}
+		// video (if somebody wants it) is what keeps the session, but while
+		// the camera hasn't sent any, audio is better than nothing for a while
+		if c.videoTrack.Load() == nil || (!hasVideo.Load() && time.Since(start) < audioOnlyDeadline) {
+			deadline.Reset(core.ConnDeadline)
+		}
+		c.onMedia()
+		track.WriteRTP(packet)
+		c.Recv += len(packet.Payload)
+	})
+
+	c.streamMu.Lock()
+	if c.closed {
+		c.streamMu.Unlock()
+		return nil
 	}
+	c.stream = stream
+	c.videoSRTP.AddSession(c.videoSession)
+	c.audioSRTP.AddSession(c.audioSession)
+	c.streamMu.Unlock()
 
 	<-deadline.C
 
@@ -218,29 +276,57 @@ func (c *Client) Start() error {
 }
 
 func (c *Client) Stop() error {
-	if c.videoSession != nil && c.videoSession.Remote != nil {
-		c.videoSRTP.DelSession(c.videoSession)
+	c.close()
+	return c.Connection.Stop()
+}
+
+func (c *Client) startSRTP() error {
+	c.streamMu.Lock()
+	defer c.streamMu.Unlock()
+
+	if c.closed {
+		return net.ErrClosed
 	}
-	if c.audioSession != nil && c.audioSession.Remote != nil {
-		c.audioSRTP.DelSession(c.audioSession)
+
+	c.videoSRTP = srtp.NewServer(":0")
+	if err := c.videoSRTP.Start(); err != nil {
+		return err
 	}
+	c.audioSRTP = srtp.NewServer(":0")
+	if err := c.audioSRTP.Start(); err != nil {
+		return err
+	}
+
+	c.videoSession = &srtp.Session{Local: c.srtpEndpoint(c.videoSRTP)}
+	c.audioSession = &srtp.Session{Local: c.srtpEndpoint(c.audioSRTP)}
+	return nil
+}
+
+// close ends the stream on the camera, then closes the SRTP sockets and the HAP
+// conn. Tracks stay open, so a reconnect can move consumers to a new session.
+func (c *Client) close() {
+	c.streamMu.Lock()
+	defer c.streamMu.Unlock()
+
+	if c.closed {
+		return
+	}
+	c.closed = true
+
+	if c.stream != nil {
+		_ = c.hap.Conn.SetDeadline(time.Now().Add(endDeadline))
+		_ = c.stream.Close()
+	}
+
+	// requests in progress (stream setup, snapshot) will fail
+	_ = c.hap.Close()
+
 	if c.videoSRTP != nil {
 		c.videoSRTP.Close()
 	}
 	if c.audioSRTP != nil {
 		c.audioSRTP.Close()
 	}
-
-	return c.Connection.Stop()
-}
-
-func (c *Client) trackByKind(kind string) *core.Receiver {
-	for _, receiver := range c.Receivers {
-		if receiver.Codec.Kind() == kind {
-			return receiver
-		}
-	}
-	return nil
 }
 
 func (c *Client) startMJPEG() error {
@@ -252,6 +338,7 @@ func (c *Client) startMJPEG() error {
 			return err
 		}
 
+		c.onMedia()
 		c.Recv += len(b)
 
 		packet := &rtp.Packet{

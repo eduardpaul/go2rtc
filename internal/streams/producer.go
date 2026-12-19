@@ -34,6 +34,10 @@ type Producer struct {
 	state    state
 	mu       sync.Mutex
 	workerID int
+
+	failures int         // sessions without (enough) media in a row, see backoff.go
+	timer    *time.Timer // waiting for the next reconnect
+	wake     func()      // reconnect without waiting for the timer
 }
 
 const SourceTemplate = "{input}"
@@ -145,6 +149,12 @@ func (p *Producer) start() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.state == stateStart {
+		// new consumer shouldn't wait for the backoff
+		p.reconnectNow()
+		return
+	}
+
 	if p.state != stateTracks {
 		return
 	}
@@ -167,7 +177,11 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
 			return
 		}
 
-		log.Warn().Err(err).Str("url", p.url).Caller().Send()
+		log.Warn().Err(err).Str("url", logURL(p.url)).Caller().Send()
+	}
+
+	if p.backoff(conn, workerID) {
+		return
 	}
 
 	p.reconnect(workerID, 0)
@@ -182,11 +196,19 @@ func (p *Producer) reconnect(workerID, retry int) {
 		return
 	}
 
+	p.stopTimer()
+
 	log.Debug().Msgf("[streams] retry=%d to url=%s", retry, p.url)
 
 	conn, err := GetProducer(p.url)
 	if err != nil {
 		log.Debug().Msgf("[streams] producer=%s", err)
+
+		if _, ok := p.conn.(mediaTimer); ok {
+			p.failures++
+			p.reconnectAfter(p.retryDelay(), workerID, retry+1)
+			return
+		}
 
 		timeout := time.Minute
 		if retry < 5 {
@@ -262,6 +284,8 @@ func (p *Producer) stop() {
 		return
 	case stateStart:
 		p.workerID++
+		p.stopTimer()
+		p.countMedia(p.conn)
 	}
 
 	log.Debug().Msgf("[streams] stop producer url=%s", p.url)

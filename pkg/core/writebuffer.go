@@ -84,9 +84,9 @@ func (w *WriteBuffer) add() {
 
 func (w *WriteBuffer) done() {
 	if w.state == start {
-		w.state = end
 		w.wg.Done()
 	}
+	w.state = end // also for Close before WriteTo, so WriteTo won't wait forever
 }
 
 // OnceBuffer will catch only first message

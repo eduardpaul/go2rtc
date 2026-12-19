@@ -92,13 +92,15 @@ func (c *Client) Dial() (err error) {
 	}
 
 	// update device address (host and/or port) before dial
-	_ = mdns.QueryOrDiscovery(c.DeviceHost(), mdns.ServiceHAP, func(entry *mdns.ServiceEntry) bool {
-		if entry.Complete() && entry.Info["id"] == c.DeviceID {
-			c.DeviceAddress = entry.Addr()
-			return true
-		}
-		return false
-	})
+	if c.DeviceID != "" { // nothing to look for without ID
+		_ = mdns.QueryOrDiscovery(c.DeviceHost(), mdns.ServiceHAP, func(entry *mdns.ServiceEntry) bool {
+			if entry.Complete() && entry.Info["id"] == c.DeviceID {
+				c.DeviceAddress = entry.Addr()
+				return true
+			}
+			return false
+		})
+	}
 
 	conn, err := net.DialTimeout("tcp", c.DeviceAddress, ConnDialTimeout)
 	if err != nil {

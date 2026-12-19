@@ -1,6 +1,7 @@
 package mjpeg
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -83,11 +84,21 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The client can leave before the first frame (ex. timeout while the camera gives
+	// no video). Don't keep the stream open for a consumer that nobody waits for.
+	stop := context.AfterFunc(r.Context(), func() { _ = cons.Stop() })
+
 	once := &core.OnceBuffer{} // init and first frame
 	_, _ = cons.WriteTo(once)
-	b = once.Buffer()
 
+	stop()
 	stream.RemoveConsumer(cons)
+
+	if r.Context().Err() != nil {
+		return
+	}
+
+	b = once.Buffer()
 
 	switch cons.CodecName() {
 	case core.CodecH264, core.CodecH265:

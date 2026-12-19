@@ -22,6 +22,11 @@ type ServerProxy interface {
 	DelConn(conn any)
 }
 
+// proxyTimeout - how long to wait for an accessory answer. Longer than controllers
+// usually wait themselves. Without it a hung accessory keeps both conns forever,
+// because nobody reads (and sees the close of) the controller conn meanwhile.
+var proxyTimeout = 30 * time.Second
+
 func ProxyHandler(srv ServerProxy, acc net.Conn) HandlerFunc {
 	return func(con net.Conn) error {
 		defer con.Close()
@@ -93,7 +98,16 @@ func (p *Proxy) handleCon(srv ServerProxy) error {
 			return err
 		}
 
-		res, ok := <-p.res
+		var res *http.Response
+		var ok bool
+
+		timeout := time.NewTimer(proxyTimeout)
+		select {
+		case res, ok = <-p.res:
+			timeout.Stop()
+		case <-timeout.C:
+			return errors.New("homekit: accessory doesn't answer")
+		}
 		if !ok {
 			return errors.New("homekit: accessory conn closed")
 		}

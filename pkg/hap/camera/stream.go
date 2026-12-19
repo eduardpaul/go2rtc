@@ -188,8 +188,12 @@ func (s *Stream) SetStreamConfig(config *SelectedStreamConfiguration) error {
 	return s.client.GetCharacter(char)
 }
 
+// Close asks the camera to end the stream session
 func (s *Stream) Close() error {
-	config := &SelectedStreamConfiguration{
+	// only the session control, without empty video and audio configs
+	config := &struct {
+		Control SessionControl `tlv8:"1"`
+	}{
 		Control: SessionControl{
 			SessionID: s.id,
 			Command:   SessionCommandEnd,
